@@ -1779,3 +1779,57 @@ TEST(vfs_extra, changePageSizeSameValue, setUp, tearDown, 0, vfs_params)
 
 	return MUNIT_OK;
 }
+
+/* Local direct regression test for out-of-order xShmMap region allocation.
+ * Calls the VFS method directly to exercise a gap in connection-local mappings.
+ * This is not the upstream integration reproduction test.
+ */
+TEST(vfs_extra, out_of_order_shm, setUp, tearDown, 0, NULL)
+{
+    sqlite3 *db;
+    sqlite3_file *file = NULL;
+    void volatile *region3 = NULL;
+    void volatile *region1 = NULL;
+    void volatile *again = NULL;
+    int rv;
+
+    OPEN("1", db);
+    rv = sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &file);
+    munit_assert_int(rv, ==, SQLITE_OK);
+    munit_assert_not_null(file);
+    rv = file->pMethods->xShmMap(file, 3, 32768, 1, &region3);
+    munit_assert_int(rv, ==, SQLITE_OK);
+    munit_assert_true(region3 != NULL);
+    rv = file->pMethods->xShmMap(file, 1, 32768, 0, &region1);
+    munit_assert_int(rv, ==, SQLITE_OK);
+    munit_assert_true(region1 != NULL);
+    rv = file->pMethods->xShmMap(file, 3, 32768, 0, &again);
+    munit_assert_int(rv, ==, SQLITE_OK);
+    munit_assert_true(again == region3);
+    /* Exercise repeated unmap/remap and preserve data across skipped regions. */
+    for (int cycle = 0; cycle < 32; cycle++) {
+        int index = 1 + cycle % 16;
+        void volatile *mapped = NULL;
+        rv = file->pMethods->xShmUnmap(file, 0);
+        munit_assert_int(rv, ==, SQLITE_OK);
+        rv = file->pMethods->xShmMap(file, index, 32768, 1, &mapped);
+        munit_assert_int(rv, ==, SQLITE_OK);
+        munit_assert_true(mapped != NULL);
+        ((volatile unsigned char *)mapped)[32767] = (unsigned char)(cycle + 1);
+        rv = file->pMethods->xShmUnmap(file, 0);
+        munit_assert_int(rv, ==, SQLITE_OK);
+        mapped = NULL;
+        rv = file->pMethods->xShmMap(file, index, 32768, 0, &mapped);
+        munit_assert_int(rv, ==, SQLITE_OK);
+        munit_assert_true(mapped != NULL);
+        munit_assert_int(((volatile unsigned char *)mapped)[32767], ==, cycle + 1);
+        for (int region = index; region >= 0; region--) {
+            void volatile *previous = NULL;
+            rv = file->pMethods->xShmMap(file, region, 32768, 0, &previous);
+            munit_assert_int(rv, ==, SQLITE_OK);
+            munit_assert_true(previous != NULL);
+        }
+    }
+    CLOSE(db);
+    return MUNIT_OK;
+}
