@@ -1505,18 +1505,22 @@ static int vfsMainFileShmMap(sqlite3_file *file, /* Handle open on database file
 		return SQLITE_OK;
 	}
 
-	PRE(region_index == f->mappedShmRegions.len);
-
-	void *region =
-	    mmap(NULL, VFS__WAL_INDEX_REGION_SIZE, PROT_READ | PROT_WRITE,
-		 MAP_SHARED, s->fd, region_index * region_size);
-	if (region == MAP_FAILED) {
-		return SQLITE_IOERR_SHMMAP;
+	/* LAB backport: populate skipped mappings in connection-local order.
+	 * Based on PR 909; adapted to the fixed-size mappings in 1.18.2.
+	 * Advance len after each successful mmap so error cleanup stays valid.
+	 */
+	for (int i = f->mappedShmRegions.len; i <= region_index; i++) {
+		PRE(f->mappedShmRegions.ptr[i] == NULL);
+		void *region = mmap(NULL, VFS__WAL_INDEX_REGION_SIZE,
+		    PROT_READ | PROT_WRITE, MAP_SHARED, s->fd,
+		    (off_t)i * region_size);
+		if (region == MAP_FAILED) {
+			return SQLITE_IOERR_SHMMAP;
+		}
+		f->mappedShmRegions.ptr[i] = region;
+		f->mappedShmRegions.len = i + 1;
 	}
-
-	f->mappedShmRegions.len = region_index + 1;
-	f->mappedShmRegions.ptr[region_index] = region;
-	*out = region;
+	*out = f->mappedShmRegions.ptr[region_index];
 	return SQLITE_OK;
 }
 
